@@ -139,20 +139,35 @@ RUN .venv/bin/python -m sie_server.cli resolve-deps \
     && echo "Bundle ${BUNDLE} requirements:" \
     && cat /tmp/bundle-requirements.txt
 
-# Bundle-specific deps go into a separate site-packages tree so the shared
-# venv layer stays byte-identical across bundles (default, sglang,
-# transformers5) of the same platform. `.venv/bin/pip` is used as the
-# resolver so shared torch/transformers/nvidia wheels are visible on
-# sys.path and only novel packages land under --target.
-# flash-attn deps carry `sys_platform == 'linux'` markers so they install on
-# Linux (this image) but not on developer machines.
+# Bundle-specific deps go into a separate site-packages tree (``bundle-libs``,
+# prepended to sys.path via a .pth) so the shared venv layer stays
+# byte-identical across bundles. Branches resolve with ``.venv/bin/pip`` (shared
+# torch/transformers/nvidia wheels visible on the venv's sys.path); bundle-libs
+# carries each bundle's closure for any package whose version differs from the
+# shared venv. flash-attn deps carry `sys_platform == 'linux'` markers so they
+# install on Linux (this image) but not on developer machines.
+#
+# Per-bundle CUDA wheel index. SGLang's sgl-kernel/flashinfer wheels live on the
+# docs.sglang.ai cu129 index (not PyPI), so the SGLang-family bundles add it.
+# The gemma bundle (sglang 0.5.13 / torch 2.11 / cu130, CUDA 13) is built by the
+# separate ``cuda13`` platform — see Dockerfile.cuda13 — not here.
 RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
     mkdir -p /app/bundle-libs; \
     if [ -s /tmp/bundle-requirements.txt ]; then \
-        .venv/bin/pip install \
-            --target=/app/bundle-libs \
-            --no-compile \
-            -r /tmp/bundle-requirements.txt; \
+        case "$BUNDLE" in \
+        sglang | sglang-embedding) \
+            .venv/bin/pip install \
+                --target=/app/bundle-libs \
+                --no-compile \
+                --extra-index-url https://docs.sglang.ai/whl/cu129/ \
+                -r /tmp/bundle-requirements.txt ;; \
+        *) \
+            .venv/bin/pip install \
+                --target=/app/bundle-libs \
+                --no-compile \
+                -r /tmp/bundle-requirements.txt ;; \
+        esac; \
     fi
 
 # bundle-libs cleanup (symmetric to the .venv cleanup in base). The .venv
@@ -184,6 +199,10 @@ FROM nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04 AS runtime-sglang
 ENV CUDA_HOME=/usr/local/cuda \
     LD_LIBRARY_PATH="/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
 FROM runtime-sglang AS runtime-sglang-embedding
+# NOTE: the gemma bundle (CUDA 13 / sglang 0.5.13 / torch 2.11 cu130) is built by
+# the separate ``cuda13`` platform — packages/sie_server/Dockerfile.cuda13 — so
+# this CUDA-12 image never produces a (mislabelled) CUDA-13 ``cuda12-gemma``
+# image. See #1415.
 
 FROM runtime-${BUNDLE} AS runtime
 
